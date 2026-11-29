@@ -102,7 +102,15 @@ class _MirrorBoard:
     其余接口全部委托给原题板，因此可以直接复用 X 线索对象的约束构造逻辑。
     """
 
-    def __init__(self, board: Board, center: Position) -> None:
+    def __init__(
+        self,
+        board: Board | None = None,
+        center: Position | None = None,
+    ) -> None:
+        # 某些 X 规则（如 1E@）会用 board.__class__() 建造临时空板，
+        # 因此这里必须允许无参构造；center=None 时代理退化为普通 Board。
+        if board is None:
+            board = Board()
         self._board = board
         self._center = center
         self._model = board.get_model()
@@ -110,6 +118,15 @@ class _MirrorBoard:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._board, name)
+
+    def __getitem__(self, pos: Position) -> Any:
+        return self._board[pos]
+
+    def __setitem__(self, pos: Position, value: Any) -> None:
+        self._board[pos] = value
+
+    def __contains__(self, item: str) -> bool:
+        return item in self._board
 
     def _is_mine_value_special(self, special: str) -> bool:
         if special in ("", "raw"):
@@ -120,7 +137,11 @@ class _MirrorBoard:
         )
 
     def _effective_var(self, pos: Position, special: str) -> IntVar | None:
-        if pos.board_key != self._center.board_key or not self._is_mine_value_special(special):
+        if (
+            self._center is None
+            or pos.board_key != self._center.board_key
+            or not self._is_mine_value_special(special)
+        ):
             return self._board.get_variable(pos, special=special)
 
         key = (pos.col, pos.row, pos.board_key, special)
