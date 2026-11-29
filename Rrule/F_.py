@@ -5,7 +5,8 @@
 
 对每个线索格 p，以 p 为中心：任意一对中心对称的格子 c 与 2p-c 如果同时为雷，
 则在这一条线索的计算中二者都视为非雷；不同线索格之间彼此独立。
-线索的展示值以及约束都使用 X 规则在该(逐线索独立修改过的)雷型下的线索值。
+线索展示与约束都使用 X 规则在该(逐线索独立修改过的)雷型下的线索值。
+支持任意右线线索：F/ 保存的是 X 线索对象的完整数据，而不是只保存数字。
 
 作者:饿魔茶茶 (3507742359)
 最后编辑时间:2026-11-30
@@ -18,15 +19,23 @@ from typing import Any, Iterator, cast
 from ortools.sat.python.cp_model import IntVar
 
 from minesweepervariants.abs.Rrule import AbstractClueRule, AbstractClueValue
-from minesweepervariants.abs.rule import AbstractValue
 from minesweepervariants.board import Board, Position, JSONObject
 from minesweepervariants.immutable_dict import ImmutableDict
 from minesweepervariants.json_object import deep_unwrap, deep_wrap
 from minesweepervariants.utils.value_template import (
     SingleIntValue,
     Template,
+    ValueTemplate,
     is_value_template,
 )
+
+_DEFAULT_VALUE_DATA: dict[str, Any] = {
+    "type": "value",
+    "data": 0,
+    "_SingleValue": True,
+    "_SingleNumberValue": True,
+    "_SingleIntValue": True,
+}
 
 
 def _parse_rule_data(rule: str) -> tuple[str, str | None]:
@@ -34,6 +43,13 @@ def _parse_rule_data(rule: str) -> tuple[str, str | None]:
     from minesweepervariants.impl.summon.summon import CONFIG
     parts = rule.split(CONFIG["delimiter"], 1)
     return parts[0], (parts[1] if len(parts) == 2 else None)
+
+
+def _freeze_json(data: Any) -> Any:
+    """把 JSONObject 归一化成可哈希/可序列化的纯 dict/list/scalar。"""
+    if isinstance(data, ImmutableDict):
+        data = dict(data)
+    return deep_unwrap(deep_wrap(data))
 
 
 def _symmetric_pos(center: Position, dcol: int, drow: int) -> Position:
@@ -55,27 +71,34 @@ def _cancel_symmetric_pairs(board: Board, center: Position) -> None:
                 continue
             if (board.get_type(pos0, special="raw") == "F" and
                     board.get_type(pos1, special="raw") == "F"):
-                # None 表示普通非雷格(N)，与出题流程清空问号后的状态一致
                 board.set_value(pos0, None)
                 board.set_value(pos1, None)
 
 
-def _clue_count(obj: AbstractValue | None) -> int:
-    """从 X 线索对象中提取数值（X 必须是数字线索规则）。"""
-    value = getattr(obj, "value", None)
-    if isinstance(value, SingleIntValue):
-        return int(value.value)
-    count = getattr(obj, "count", None)
-    if isinstance(count, int) and not isinstance(count, bool):
-        return count
-    raise ValueError("[F/] 的参数 X 必须产生数字线索")
+def _reconstruct_x_clue(
+    pos: Position | None,
+    rule: str,
+    value_data: Any,
+) -> AbstractClueValue:
+    """按保存的规则数据与线索模板原样重建 X 线索对象。"""
+    from minesweepervariants.impl.impl_obj import get_rule, get_value
+    rule_id = get_rule(rule).id
+    # deep_wrap 会把内层 list 转成 tuple，避免框架 deep_unwrap 对 list 返回 None。
+    data = deep_wrap(value_data)
+    clue = get_value(pos, rule_id, data)
+    if not isinstance(clue, AbstractClueValue):
+        raise ValueError(f"[F/] 无法重建线索规则 [{rule}]")
+    return clue
 
 
 class _MirrorBoard:
     """
-    题板代理：把原始雷变量替换成"以 center 为中心的对称抵消"后的有效雷变量。
+    题板代理：把原始雷变量替换成"以 center 为中心的对称抵消"后的有效变量。
 
-    e(c) = mine(c) AND NOT mine(2*center-c)，成对雷同时消失。
+    对雷变量 / 雷值命名空间 c，只有当 c 与其镜像格都是雷时才成对抵消：
+        eff(c) = value(c)           当 c 与 mirror(c) 不同时为雷
+        eff(c) = 0                  当 c 与 mirror(c) 同时为雷
+    中心格 mirror(c) == c 不构成“一对”格子，因此保持原值。
     其余接口全部委托给原题板，因此可以直接复用 X 线索对象的约束构造逻辑。
     """
 
@@ -83,46 +106,60 @@ class _MirrorBoard:
         self._board = board
         self._center = center
         self._model = board.get_model()
-        self._cache: dict[tuple[int, int, str | None], IntVar | None] = {}
+        self._cache: dict[tuple[int, int, str | None, str], IntVar | None] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._board, name)
 
+    def _is_mine_value_special(self, special: str) -> bool:
+        if special in ("", "raw"):
+            return True
+        return (
+            self._board.has_type_special(special)
+            or self._board.has_variable_special(special)
+        )
+
     def _effective_var(self, pos: Position, special: str) -> IntVar | None:
-        if special not in ("", "raw") or pos.board_key != self._center.board_key:
+        if pos.board_key != self._center.board_key or not self._is_mine_value_special(special):
             return self._board.get_variable(pos, special=special)
 
-        key = (pos.col, pos.row, pos.board_key)
+        key = (pos.col, pos.row, pos.board_key, special)
         if key in self._cache:
             return self._cache[key]
 
-        var = self._board.get_variable(pos)
-        if var is None:
-            self._cache[key] = None
-            return None
+        raw_var = self._board.get_variable(pos)
+        value_var = self._board.get_variable(pos, special=special)
+        if raw_var is None or value_var is None:
+            self._cache[key] = value_var
+            return value_var
 
         mirror = Position(
             2 * self._center.col - pos.col,
             2 * self._center.row - pos.row,
             pos.board_key,
         )
-        if not self._board.is_valid(mirror):
-            # 没有对称伙伴，保持原值
-            self._cache[key] = var
-            return var
+        if mirror == pos or not self._board.is_valid(mirror):
+            self._cache[key] = value_var
+            return value_var
+        mirror_var = self._board.get_variable(mirror)
+        if mirror_var is None:
+            self._cache[key] = value_var
+            return value_var
 
-        mvar = self._board.get_variable(mirror)
-        if mvar is None:
-            self._cache[key] = var
-            return var
+        # cancel 只在“本格与镜像格同时为雷”时为真；这与 fill() 中
+        # _cancel_symmetric_pairs 的判定完全一致。
+        cancel = self._model.new_bool_var("F/_cancel")
+        self._model.add(cancel == 1).only_enforce_if([raw_var, mirror_var])
+        self._model.add(cancel == 0).only_enforce_if(raw_var.Not())
+        self._model.add(cancel == 0).only_enforce_if(mirror_var.Not())
 
-        eff = self._model.new_bool_var("F/_effective")
-        if mirror == pos:
-            # 中心自对称：按规则定义必然抵消为 0
-            self._model.add(eff == 0)
+        if special in ("", "raw"):
+            eff = self._model.new_bool_var("F/_effective")
         else:
-            self._model.add(eff == var).only_enforce_if(mvar.Not())
-            self._model.add(eff == 0).only_enforce_if(mvar)
+            # 雷值命名空间可能是任意整数，不能用固定小区间截断。
+            eff = self._model.new_int_var(-10 ** 9, 10 ** 9, "F/_effective_value")
+        self._model.add(eff == value_var).only_enforce_if(cancel.Not())
+        self._model.add(eff == 0).only_enforce_if(cancel)
         self._cache[key] = eff
         return eff
 
@@ -137,17 +174,16 @@ class _MirrorBoard:
         *args: Any,
         **kwargs: Any,
     ) -> list[Any]:
-        special = kwargs.get("special", "")
-        if mode in ("var", "variable") and special in ("", "raw"):
+        special = kwargs.get("special", args[0] if args else "")
+        if mode in ("var", "variable") and self._is_mine_value_special(special):
             result: list[Any] = []
             for pos in positions:
+                if drop_none and not self._board.in_bounds(pos):
+                    continue
                 var = self.get_variable(pos, special)
-                if var is None:
-                    if drop_none:
-                        continue
-                    result.append(None)
-                else:
-                    result.append(var)
+                if var is None and drop_none:
+                    continue
+                result.append(var)
             return result
         return self._board.batch(
             positions, mode, drop_none=drop_none, *args, **kwargs
@@ -161,8 +197,8 @@ class _MirrorBoard:
         *args: Any,
         **kwargs: Any,
     ) -> Iterator[tuple[Position, Any]]:
-        special = kwargs.get("special", "")
-        if mode in ("var", "variable") and special in ("", "raw"):
+        special = kwargs.get("special", args[0] if args else "")
+        if mode in ("var", "variable") and self._is_mine_value_special(special):
             for pos, _ in self._board(target, mode="pos", key=key, *args, **kwargs):
                 var = self.get_variable(pos, special)
                 if var is not None:
@@ -171,55 +207,84 @@ class _MirrorBoard:
             yield from self._board(target, mode=mode, key=key, *args, **kwargs)
 
 
-class DataFSlash(SingleIntValue):
-    """[F/] 线索的实际数据：X 规则 ID、X 的 data、X 线索的原始模板与数值。"""
+class DataFSlash(ValueTemplate):
+    """[F/] 线索的实际数据：X 的规则 ID / data / X 线索的完整模板。"""
 
     def __init__(
         self,
-        count: int,
+        pos: Position | None,
         rule: str,
         rule_data: str | None = None,
         value_data: Any = None,
+        is_mine: bool = False,
     ) -> None:
-        super().__init__(count)
-        self.count = count
+        super().__init__(is_mine=is_mine)
+        self.pos = pos
         self.rule = rule
         self.rule_data = rule_data
-        # 保存 X 线索对象的完整模板，以便原样重建 X 线索（含其私有元数据）
-        if value_data is None:
-            self.value_data = {
-                "type": "value",
-                "data": count,
-                "_SingleValue": True,
-                "_SingleNumberValue": True,
-                "_SingleIntValue": True,
-            }
-        else:
-            self.value_data = deep_unwrap(deep_wrap(dict(value_data)))
+        self.value_data = (
+            _freeze_json(value_data) if value_data is not None
+            else dict(_DEFAULT_VALUE_DATA)
+        )
+        self._xobj: AbstractClueValue | None = None
 
     def _template(self) -> Template:
         result = super()._template()
+        result["data"] = self.value_data
         result["_FSlash"] = True
-        result["data"] = self.count
         result["rule"] = self.rule
         result["rule_data"] = self.rule_data
         result["value_data"] = self.value_data
         return result
 
     @classmethod
-    def try_from(cls, data: Template) -> DataFSlash | None:
+    def try_from(
+        cls,
+        data: Template,
+        pos: Position | None = None,
+    ) -> DataFSlash | None:
         if not data.get("_FSlash", False):
-            base = SingleIntValue.try_from(data)
-            if base is None:
-                return None
-            return cls(base.value, "V", None)
-        count = cast(int, data["data"])
+            # 兼容把普通右线线索直接当成 X=V 的旧数据
+            return cls(pos, "V", None, data)
+        value_data = data.get("value_data", data.get("data"))
+        if value_data is None:
+            value_data = dict(_DEFAULT_VALUE_DATA)
         return cls(
-            count,
+            pos,
             cast(str, data["rule"]),
             cast(str | None, data.get("rule_data")),
-            data.get("value_data"),
+            value_data,
         )
+
+    @property
+    def xobj(self) -> AbstractClueValue:
+        """重建 X 线索对象；这是显示与约束的唯一数据来源。"""
+        if self._xobj is None:
+            self._xobj = _reconstruct_x_clue(self.pos, self.rule, self.value_data)
+        return self._xobj
+
+    @property
+    def xvalue(self) -> ValueTemplate | None:
+        value = getattr(self.xobj, "value", None)
+        return value if isinstance(value, ValueTemplate) else None
+
+    def __repr__(self) -> str:
+        text = self.xobj.__repr__()
+        if text != "\x00":
+            return text
+        if (value := self.xvalue) is not None:
+            return value.__repr__()
+        return "?"
+
+    def compose(self) -> Any:
+        if (value := self.xvalue) is not None:
+            return value.compose()
+        return super().compose()
+
+    def web_component(self) -> Any:
+        if (value := self.xvalue) is not None:
+            return value.web_component()
+        return super().web_component()
 
 
 class RuleFSlash(AbstractClueRule):
@@ -229,7 +294,7 @@ class RuleFSlash(AbstractClueRule):
     doc = (
         "F/:X. For every clue, centered on that cell: if two centrally symmetric "
         "cells are both mines, both count as non-mines for that clue only. "
-        "The clue shows X's value under this per-clue transformation."
+        "The clue is the X clue under this per-clue transformation."
     )
     doc.zh_CN = (
         "F/:X。对于每个线索，以该线索为中心：如果两个中心对称的格子都为雷，"
@@ -259,10 +324,8 @@ class RuleFSlash(AbstractClueRule):
             _cancel_symmetric_pairs(temp, pos)
             self.xrule.fill(temp)
             xobj = temp.get_value(pos)
-            count = _clue_count(xobj)
             board.set_value(pos, ValueFSlash(
                 pos,
-                count=count,
                 rule=self.rule_id,
                 rule_data=self.rule_data,
                 value_data=xobj.json(),
@@ -280,7 +343,7 @@ class ValueFSlash(AbstractClueValue):
     def __init__(
         self,
         pos: Position,
-        count: int = 0,
+        count: int | None = None,
         rule: str = "V",
         rule_data: str | None = None,
         value_data: Any = None,
@@ -289,29 +352,49 @@ class ValueFSlash(AbstractClueValue):
     ) -> None:
         super().__init__(pos, *args, **kwargs)
         self.pos = pos
-        self.count = count
         self.rule = rule
         self.rule_data = rule_data
-        self.value = DataFSlash(count, rule, rule_data, value_data)
+        if value_data is None and count is not None:
+            value_data = {**_DEFAULT_VALUE_DATA, "data": count}
+        self.value = DataFSlash(pos, rule, rule_data, value_data)
+
+    @property
+    def count(self) -> int:
+        """兼容旧调用：尽可能返回 X 线索的数值，非数字线索返回 0。"""
+        xobj = self.value.xobj
+        count = getattr(xobj, "count", None)
+        if isinstance(count, int) and not isinstance(count, bool):
+            return count
+        value = getattr(xobj, "value", None)
+        if isinstance(value, SingleIntValue):
+            return int(value.value)
+        return 0
 
     @classmethod
-    def from_json(cls, pos: Position, data: JSONObject) -> AbstractValue:
+    def from_json(cls, pos: Position, data: JSONObject) -> AbstractClueValue:
         _data = deep_unwrap(data)
         if not is_value_template(_data):
             raise TypeError("value is not template")
-        value = DataFSlash.try_from(cast(Template, _data))
+        value = DataFSlash.try_from(cast(Template, _data), pos)
         if value is None:
             raise ValueError("value is empty")
-        return cls(pos, value.count, value.rule, value.rule_data, value.value_data)
+        return cls(
+            pos,
+            rule=value.rule,
+            rule_data=value.rule_data,
+            value_data=value.value_data,
+        )
 
     def _x_clue(self) -> AbstractClueValue:
-        """按保存的 X 规则与原始线索模板重建 X 线索对象。"""
-        from minesweepervariants.impl.impl_obj import get_rule, get_value
-        rule_id = get_rule(self.rule).id
-        clue = get_value(self.pos, rule_id, ImmutableDict(self.value.value_data))
-        if not isinstance(clue, AbstractClueValue):
-            raise ValueError(f"[F/] 无法重建线索规则 [{self.rule}]")
-        return clue
+        """返回按保存的 X 规则与完整模板重建的线索对象。"""
+        return self.value.xobj
+
+    def compose(self, board: Board) -> Any:
+        """非数字线索必须沿用 X 自己的图形组件，而不是退化成 repr 文本。"""
+        return self._x_clue().compose(board)
+
+    def web_component(self, board: Board) -> Any:
+        return self._x_clue().web_component(board)
 
     def high_light(self, board: Board) -> list[Position]:
         temp = board.clone()
@@ -319,10 +402,9 @@ class ValueFSlash(AbstractClueValue):
         return self._x_clue().high_light(temp)
 
     def invalid(self, board: Board) -> bool:
-        positions = self.high_light(board)
-        if not positions:
-            return True
-        return board.batch(positions, mode="type", special="raw").count("N") == 0
+        temp = board.clone()
+        _cancel_symmetric_pairs(temp, self.pos)
+        return self._x_clue().invalid(temp)
 
     def create_constraints(self, board: Board, switch) -> None:
         model = board.get_model()
