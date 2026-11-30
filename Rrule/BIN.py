@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Dict, List, Optional, cast
 
 from minesweepervariants.abs.Rrule import AbstractClueRule, AbstractClueValue
@@ -41,6 +42,19 @@ def _freeze_json(data: Any) -> Any:
     if isinstance(data, ImmutableDict):
         data = dict(data)
     return deep_unwrap(deep_wrap(data))
+
+
+def _row_display_child(element: Dict) -> Dict:
+    """复制子线索渲染元素，并把顶层宽度交还横向容器分配。
+
+    子线索的 ``compose`` 一般是 ``get_col(dummy, text, dummy)``，顶层宽度会被
+    dummy 固定成 0.01。直接放进 ``get_row`` 时渲染器会把整列压成 1px，图片中
+    表现为数字不显示。这里只放宽顶层约束，不改变子元素自身的排版语义。
+    """
+    child = deepcopy(element)
+    child["width"] = "auto"
+    child["dominant"] = "width"
+    return child
 
 
 def _reconstruct_clue(
@@ -205,16 +219,7 @@ class ValueBIN(AbstractClueValue):
 
     def compose(self, board: Board) -> Dict:
         clues = self.value._display_clues()
-        children: list[Dict] = []
-        for clue in clues:
-            # 子线索的 compose 通常是 get_col(dummy, text, dummy)，其宽度会被
-            # dummy 固定成 0.01。直接放进 get_row 会让渲染器把整列压成 1px，
-            # 表现为图片里数字“显示不出来”。这里把顶层宽度交还行容器分配。
-            child = dict(clue.compose(board))
-            child["width"] = "auto"
-            child["dominant"] = "width"
-            children.append(child)
-        return get_row(*children)
+        return get_row(*(_row_display_child(clue.compose(board)) for clue in clues))
 
     def web_component(self, board: Board) -> Dict:
         return MultiNumber(sorted(str(clue) for clue in self.value._display_clues()))
