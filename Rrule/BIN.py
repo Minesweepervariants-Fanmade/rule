@@ -1,20 +1,129 @@
-from typing import Dict, List, Optional
-from ....abs.Rrule import AbstractClueRule, AbstractClueValue
-from typing import cast
-from minesweepervariants.abs.rule import AbstractValue
-from minesweepervariants.json_object import deep_unwrap
-from minesweepervariants.utils.value_template import is_value_template, Template, SingleIntValue
-from minesweepervariants.board import JSONObject, Board, Position
-from ..sharpRule.Csharp import FakeSwitch
-from ....utils.impl_obj import VALUE_QUESS
-from ....utils.tool import get_random
-from ....impl.impl_obj import get_value
-from ....utils.image_template import get_text, get_row
-from ....utils.web_template import MultiNumber
-from ....immutable_dict import ImmutableDict
-from base64 import b64encode
+from __future__ import annotations
 
-VALUE_SPLIT: bytes = b'BIN_SPLIT_FLAG'
+from typing import Any, Dict, List, Optional, cast
+
+from minesweepervariants.abs.Rrule import AbstractClueRule, AbstractClueValue
+from minesweepervariants.abs.rule import AbstractValue
+from minesweepervariants.board import Board, JSONObject, Position
+from minesweepervariants.immutable_dict import ImmutableDict
+from minesweepervariants.json_object import deep_unwrap, deep_wrap
+from minesweepervariants.utils.impl_obj import VALUE_QUESS
+from minesweepervariants.utils.image_template import get_row
+from minesweepervariants.utils.value_template import (
+    Template,
+    ValueTemplate,
+    is_value_template,
+)
+from minesweepervariants.utils.web_template import MultiNumber
+
+from ..sharpRule.Csharp import FakeSwitch
+
+
+_DEFAULT_VALUE_DATA: dict[str, Any] = {
+    "type": "value",
+    "data": 0,
+    "_SingleValue": True,
+    "_SingleNumberValue": True,
+    "_SingleIntValue": True,
+}
+
+
+def _parse_rule_data(rule: str) -> tuple[str, str | None]:
+    """把 "X" 或 "X:data" 拆成规则 ID 与 data。"""
+    from minesweepervariants.impl.summon.summon import CONFIG
+
+    parts = rule.split(CONFIG["delimiter"], 1)
+    return parts[0], (parts[1] if len(parts) == 2 else None)
+
+
+def _freeze_json(data: Any) -> Any:
+    """把 JSONObject 归一化成可哈希/可序列化的纯 dict/list/scalar。"""
+    if isinstance(data, ImmutableDict):
+        data = dict(data)
+    return deep_unwrap(deep_wrap(data))
+
+
+def _reconstruct_clue(
+    pos: Position | None,
+    rule: str,
+    value_data: Any,
+) -> AbstractClueValue:
+    """按保存的规则 ID 与线索模板重建子规则线索。"""
+    from minesweepervariants.impl.impl_obj import get_value
+
+    clue = get_value(pos, rule, deep_wrap(value_data))
+    if not isinstance(clue, AbstractClueValue):
+        raise ValueError(f"[BIN] 无法重建线索规则 [{rule}]")
+    return clue
+
+
+class DataBIN(ValueTemplate):
+    """[BIN] 线索的实际数据：两个子规则 ID 与两个线索的完整模板。"""
+
+    def __init__(
+        self,
+        pos: Position | None = None,
+        rules: tuple[str, str] | None = None,
+        values: tuple[Any, Any] | None = None,
+        is_mine: bool = False,
+    ) -> None:
+        super().__init__(is_mine=is_mine)
+        self.pos = pos
+        self.rules: tuple[str, str] = tuple(rules or ("V", "V"))  # type: ignore[assignment]
+        self.values: tuple[Any, Any] = tuple(  # type: ignore[assignment]
+            _freeze_json(value) if value is not None else dict(_DEFAULT_VALUE_DATA)
+            for value in (values or (_DEFAULT_VALUE_DATA, _DEFAULT_VALUE_DATA))
+        )
+        self._cache: dict[tuple[int, int], AbstractClueValue] = {}
+
+    def _template(self) -> Template:
+        result = super()._template()
+        result["data"] = list(self.values)
+        result["_BIN"] = True
+        result["rules"] = list(self.rules)
+        result["values"] = list(self.values)
+        return result
+
+    @classmethod
+    def try_from(
+        cls,
+        data: Template,
+        pos: Position | None = None,
+    ) -> DataBIN | None:
+        if not data.get("_BIN", False):
+            return None
+        rules = data.get("rules")
+        values = data.get("values")
+        if not isinstance(rules, (tuple, list)) or len(rules) != 2:
+            return None
+        if not isinstance(values, (tuple, list)) or len(values) != 2:
+            return None
+        return cls(
+            pos,
+            (cast(str, rules[0]), cast(str, rules[1])),
+            (values[0], values[1]),
+        )
+
+    def clue(self, value_index: int, rule_index: int) -> AbstractClueValue:
+        """取第 value_index 个值按第 rule_index 个子规则解释后的线索对象。"""
+        key = (value_index, rule_index)
+        if key not in self._cache:
+            self._cache[key] = _reconstruct_clue(
+                self.pos,
+                self.rules[rule_index],
+                self.values[value_index],
+            )
+        return self._cache[key]
+
+    def _display_clues(self) -> list[AbstractClueValue]:
+        clues: list[AbstractClueValue] = []
+        for index in range(2):
+            try:
+                clues.append(self.clue(index, index))
+            except Exception:
+                clues.append(VALUE_QUESS)
+        clues.sort(key=lambda clue: str(clue))
+        return clues
 
 
 class RuleBIN(AbstractClueRule):
@@ -29,138 +138,105 @@ class RuleBIN(AbstractClueRule):
 
     def __init__(self, board: Board = None, data: str = "") -> None:
         super().__init__(board, data)
-        data_parts = data.split(";")
-        if len(data_parts) != 2:
-            raise ValueError("BIN rule requires two sub-rules")
+        # 无参数（或只写成规则 ID）时给出可验证的默认 X=Y=V，
+        # 与 F/ 等组合规则的默认参数行为保持一致，不影响显式传参语义。
+        parts = [part for part in (data or "").split(";") if part.strip()]
+        if not parts or (data or "").strip() == self.id:
+            parts = ["V", "V"]
+        elif len(parts) == 1:
+            parts.append("V")
+        elif len(parts) > 2:
+            parts = parts[:2]
 
-        self.rules = [
-            board.get_rule_instance(
-                rule_name=self._parse_rule_data(data_parts[0])[0],
-                data=self._parse_rule_data(data_parts[0])[1], add=False
-            ), board.get_rule_instance(
-                rule_name=self._parse_rule_data(data_parts[1])[0],
-                data=self._parse_rule_data(data_parts[1])[1], add=False
-            )
-        ]
+        from minesweepervariants.impl.impl_obj import get_rule
 
-    def _parse_rule_data(self, rule: str):
-        # 解析规则 ID 和 data
-        from minesweepervariants.impl.summon.summon import CONFIG
-        parts = rule.split(CONFIG["delimiter"], 1)
-        rule_id = parts[0]
-        data = parts[1] if len(parts) == 2 else None
-        return rule_id, data
+        self.rules: list[AbstractClueRule] = []
+        for part in parts:
+            rule_id, rule_data = _parse_rule_data(part)
+            rule = get_rule(rule_id)(board=board, data=rule_data)
+            if not isinstance(rule, AbstractClueRule):
+                raise ValueError(f"[BIN] 子规则必须是右线规则: {part}")
+            self.rules.append(rule)
 
     def fill(self, board: Board) -> Board:
         if not all(self.rules):
             raise ValueError("Sub-rules for BIN are not properly defined")
-        boards: List[Board] = []
-        for rule in self.rules:
-            boards.append(rule.fill(board.clone()))
+
+        boards = [rule.fill(board.clone()) for rule in self.rules]
         for key in board.get_interactive_keys():
             for pos, _ in board("N", key=key):
-                values = [boards[i].get_value(pos) for i in range(2)]
-                # if get_random().randint(0, 1):
-                #     values[0], values[1] = values[1], values[0]
-                rule_list: tuple[bytes, bytes] = (
-                    values[0].type(),
-                    values[1].type()
-                )
-                code_list: tuple[bytes, bytes] = (
-                    values[0].code(),
-                    values[1].code()
-                )
-                board.set_value(pos, ValueBIN(pos, code_list, rule_list, None))
+                values = [sub_board.get_value(pos) for sub_board in boards]
+                if any(value is None for value in values):
+                    board.set_value(pos, VALUE_QUESS)
+                    continue
+                rules = tuple(str(value.id) for value in values)
+                value_datas = tuple(value.json() for value in values)
+                board.set_value(pos, ValueBIN(pos, rules, value_datas))
         return board
 
 
 class ValueBIN(AbstractClueValue):
     id = RuleBIN.id
-    def __init__(
-        self, pos: 'Position',
-        value: Optional[tuple[bytes, bytes]] = None,
-        rule: Optional[tuple[bytes, bytes]] = None,
-        code: bytes | None = None
-    ):
-        super().__init__(pos, b'')
-        if not code:
-            self.value: tuple[bytes, bytes] = value
-            self.rule: tuple[bytes, bytes] = rule
-        else:
-            code_a, code_b, type_a, type_b = code.split(VALUE_SPLIT)
-            self.value: tuple[bytes, bytes] = (code_a, code_b)
-            self.rule: tuple[bytes, bytes] = (type_a, type_b)
 
-    def __repr__(self):
-        obj1 = self.get_clue(self.value[0], self.rule[0])
-        obj2 = self.get_clue(self.value[1], self.rule[1])
-        return " ".join(sorted([str(obj) for obj in [obj1, obj2]]))
+    def __init__(
+        self,
+        pos: Position,
+        rules: tuple[str, str] | None = None,
+        values: tuple[Any, Any] | None = None,
+        code: bytes | None = None,
+    ) -> None:
+        super().__init__(pos)
+        if code is not None:
+            raise ValueError("旧版 BIN 线索数据不再支持，请重新生成题板")
+        self.value = DataBIN(pos, rules, values)
 
     @classmethod
-    def type(cls) -> bytes:
-        return "BIN".encode("ascii")
+    def from_json(cls, pos: Position, data: JSONObject) -> AbstractClueValue:
+        _data = deep_unwrap(data)
+        if not is_value_template(_data):
+            raise TypeError("value is not template")
+        value = DataBIN.try_from(cast(Template, _data), pos)
+        if value is None:
+            raise ValueError("value is empty")
+        return cls(pos, value.rules, value.values)
 
-    def code(self) -> bytes:
-        code_a = self.value[0]
-        code_b = self.value[1]
-        type_a = self.rule[0]
-        type_b = self.rule[1]
-        return VALUE_SPLIT.join([code_a, code_b, type_a, type_b])
+    def __repr__(self) -> str:
+        return " ".join(str(clue) for clue in self.value._display_clues())
+
+    def compose(self, board: Board) -> Dict:
+        clues = self.value._display_clues()
+        return get_row(clues[0].compose(board), clues[1].compose(board))
+
+    def web_component(self, board: Board) -> Dict:
+        return MultiNumber(sorted(str(clue) for clue in self.value._display_clues()))
 
     def high_light(self, board: Board) -> List[Position]:
-        positions = set()
-        for i in range(2):
-            for j in range(2):
-                clue = self.get_clue(self.value[i], self.rule[j])
-                if clue:
-                    hl = clue.high_light(board)
-                    if hl:
-                        positions.update(hl)
+        positions: set[Position] = set()
+        for value_index in range(2):
+            for rule_index in range(2):
+                try:
+                    clue = self.value.clue(value_index, rule_index)
+                except Exception:
+                    continue
+                high_light = clue.high_light(board)
+                if high_light:
+                    positions.update(high_light)
         return list(positions)
 
-    def compose(self, board) -> Dict:
-        obj1 = self.get_clue(self.value[0], self.rule[0])
-        obj2 = self.get_clue(self.value[1], self.rule[1])
-        return get_row(
-            obj1.compose(board),
-            obj2.compose(board)
-        )
-
-    def web_component(self, board) -> Dict:
-        return MultiNumber(sorted([
-            str(self.get_clue(self.value[0], self.rule[0])),
-            str(self.get_clue(self.value[1], self.rule[1]))
-        ]))
-
-    def get_clue(self, value: bytes, rule: bytes) -> Optional[AbstractClueValue]:
-        clue_code = bytearray()
-        try:
-            clue_code.extend(rule)
-            clue_code.extend(b'|')
-            clue_code.extend(value)
-            return get_value(self.pos, rule.decode("ascii"), ImmutableDict({
-                "old_style": True,
-                "type": b64encode(rule).decode(),
-                "code": b64encode(value).decode()
-            }))
-        except:
-            return VALUE_QUESS
-
-    def create_constraints(self, board: Board, switch):
-        clue1 = self.get_clue(self.value[0], self.rule[0])
-        clue2 = self.get_clue(self.value[1], self.rule[1])
-
-        clue3 = self.get_clue(self.value[0], self.rule[1])
-        clue4 = self.get_clue(self.value[1], self.rule[0])
+    def create_constraints(self, board: Board, switch) -> None:
+        clue1 = self.value.clue(0, 0)
+        clue2 = self.value.clue(1, 1)
+        clue3 = self.value.clue(0, 1)
+        clue4 = self.value.clue(1, 0)
 
         model = board.get_model()
         s = switch.get(model, self)
 
         select1 = model.new_bool_var(f"BIN_select1_{self.pos}")
         select2 = model.new_bool_var(f"BIN_select2_{self.pos}")
-        model.add(select1 == 0).OnlyEnforceIf(s.Not())
-        model.add(select2 == 0).OnlyEnforceIf(s.Not())
-        model.add(sum([select1, select2]) == 1).OnlyEnforceIf(s)
+        model.add(select1 == 0).only_enforce_if(s.Not())
+        model.add(select2 == 0).only_enforce_if(s.Not())
+        model.add(select1 + select2 == 1).only_enforce_if(s)
 
         clue1.create_constraints(board, FakeSwitch(select1))
         clue2.create_constraints(board, FakeSwitch(select1))
