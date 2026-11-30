@@ -205,7 +205,16 @@ class ValueBIN(AbstractClueValue):
 
     def compose(self, board: Board) -> Dict:
         clues = self.value._display_clues()
-        return get_row(clues[0].compose(board), clues[1].compose(board))
+        children: list[Dict] = []
+        for clue in clues:
+            # 子线索的 compose 通常是 get_col(dummy, text, dummy)，其宽度会被
+            # dummy 固定成 0.01。直接放进 get_row 会让渲染器把整列压成 1px，
+            # 表现为图片里数字“显示不出来”。这里把顶层宽度交还行容器分配。
+            child = dict(clue.compose(board))
+            child["width"] = "auto"
+            child["dominant"] = "width"
+            children.append(child)
+        return get_row(*children)
 
     def web_component(self, board: Board) -> Dict:
         return MultiNumber(sorted(str(clue) for clue in self.value._display_clues()))

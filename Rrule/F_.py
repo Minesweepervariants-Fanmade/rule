@@ -220,7 +220,7 @@ class _MirrorBoard:
     ) -> Iterator[tuple[Position, Any]]:
         special = kwargs.get("special", args[0] if args else "")
         if mode in ("var", "variable") and self._is_mine_value_special(special):
-            for pos, _ in self._board(target, mode="pos", key=key, *args, **kwargs):
+            for pos in self._board(target, mode="pos", key=key, *args, **kwargs):
                 var = self.get_variable(pos, special)
                 if var is not None:
                     yield pos, var
