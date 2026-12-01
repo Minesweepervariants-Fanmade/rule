@@ -5199,5 +5199,12 @@
         "author_uid": 2201963934,
         "author_name": "NT",
         "doc": "猜nanahira"
+    },
+    {
+        "time": 1796125178.2740293,
+        "name": "V*",
+        "author_uid": 2201963934,
+        "author_name": "NT",
+        "doc": "Π雷值: 线索数表示周围八个格中雷值的乘积"
     }
 ]
