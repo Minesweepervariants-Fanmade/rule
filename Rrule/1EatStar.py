@@ -163,6 +163,6 @@ class Value1EatStar(AbstractClueValue):
                 continue
             count_swtich = model.new_bool_var(f"1E*_{self.pos}_{pos}")
             count_list.append(count_swtich)
-            model.add_bool_and([var.Not() for var in var_list]).OnlyEnforceIf(s, count_swtich)
-            model.add_bool_or(var_list).OnlyEnforceIf(s, count_swtich.Not())
-        model.add(sum(count_list) == self.value.value).OnlyEnforceIf(s)
+            model.add_bool_and([var.Not() for var in var_list]).only_enforce_if(s, count_swtich)
+            model.add_bool_or(var_list).only_enforce_if(s, count_swtich.Not())
+        model.add(sum(count_list) == self.value.value).only_enforce_if(s)
