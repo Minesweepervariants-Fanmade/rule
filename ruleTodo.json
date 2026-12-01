@@ -5256,5 +5256,12 @@
         "author_uid": 3507742359,
         "author_name": "饿魔茶茶",
         "doc": "此规则添加后使所有规则失效"
+    },
+    {
+        "time": 1796151061.5611913,
+        "name": "enderror",
+        "author_uid": 3507742359,
+        "author_name": "饿魔茶茶",
+        "doc": "此规则添加后使error规则失效"
     }
 ]
