@@ -259,10 +259,13 @@ class _OcclusionBoard:
                 f"1E@'/_corner_blocked_{pos.board_key}_{center.row}_{center.col}"
                 f"_{pos.row}_{pos.col}_{index}"
             )
+            # blocked 与 OR(blocker_vars) 必须严格等价：
+            #   blocked => 至少一颗阻挡雷
+            #   任一颗阻挡雷 => blocked
+            # 两者缺一都会让求解器把“实际被挡住的角点”当成未挡住。
             self._model.add_bool_or(blocker_vars).only_enforce_if(blocked)
-            self._model.add(blocked == 0).only_enforce_if(
-                [var.Not() for var in blocker_vars]
-            )
+            for var in blocker_vars:
+                self._model.add_implication(var, blocked)
             corner_blocked.append(blocked)
 
         if not corner_blocked:
@@ -274,10 +277,12 @@ class _OcclusionBoard:
             f"1E@'/_occluded_{pos.board_key}_{center.row}_{center.col}"
             f"_{pos.row}_{pos.col}"
         )
+        # occluded 与 OR(corner_blocked) 必须严格等价：
+        #   occluded => 至少一个角点被挡住
+        #   任一角点被挡住 => occluded
         self._model.add_bool_or(corner_blocked).only_enforce_if(occluded)
-        self._model.add(occluded == 0).only_enforce_if(
-            [var.Not() for var in corner_blocked]
-        )
+        for var in corner_blocked:
+            self._model.add_implication(var, occluded)
 
         active = self._model.new_bool_var(
             f"1E@'/_active_{pos.board_key}_{center.row}_{center.col}_"
