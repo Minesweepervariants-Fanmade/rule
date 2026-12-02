@@ -13,6 +13,10 @@
 原雷状态；后者是至少一个角点被挡，并不足以把该格视为非雷。另外，判断某个
 雷是否被挡住时不计入它自身——自己不能遮挡自己。
 
+当两颗雷斜向相邻（"两雷夹角"）、共同占用一个格点时，该格点被视为完全封死：
+视线不能穿过这个角看到它后面的格子。因此某个角点除了被"射线上的雷"挡住外，
+还可能被射线途经的这种封死格点挡住。
+
 线索的展示与约束都使用 X 规则在这份"逐线索独立遮挡后的雷型"下的线索值。
 与 [F/] 一样，支持任意右线线索：保存的是 X 线索对象的完整数据，而不是只保存
 一个数字。
@@ -24,6 +28,7 @@
 from __future__ import annotations
 
 import importlib
+from fractions import Fraction
 from functools import cache
 from typing import Any, Iterator, cast
 
@@ -32,6 +37,7 @@ from ortools.sat.python.cp_model import IntVar
 from minesweepervariants.abs.Rrule import AbstractClueRule, AbstractClueValue
 from minesweepervariants.board import Board, Position, JSONObject
 from minesweepervariants.immutable_dict import ImmutableDict
+from minesweepervariants.impl.summon.solver import Switch
 from minesweepervariants.json_object import deep_unwrap, deep_wrap
 from minesweepervariants.utils.value_template import (
     SingleIntValue,
@@ -103,6 +109,116 @@ def _corner_blocker_sets(
     return tuple(result)
 
 
+@cache
+def _ray_grid_points(
+    rows: int,
+    cols: int,
+    clue_row: int,
+    clue_col: int,
+    point_row: int,
+    point_col: int,
+) -> tuple[tuple[int, int], ...]:
+    """返回线索中心到格点 (point_row, point_col) 的射线经过的整数格点。
+
+    包含终点本身。只有斜率为 0/±1（在格点坐标下）的射线才会途经中间格点。
+    线索中心位于半整数坐标，用二倍坐标做精确有理数运算。
+    """
+    den_row = 2 * point_row - 2 * clue_row - 1
+    den_col = 2 * point_col - 2 * clue_col - 1
+    result: list[tuple[int, int]] = []
+    for grid_row in range(rows + 1):
+        ratio = Fraction(
+            2 * grid_row - 2 * clue_row - 1,
+            den_row,
+        )
+        if not (0 <= ratio <= 1):
+            continue
+        col_frac = Fraction(2 * clue_col + 1, 2) + ratio * Fraction(den_col, 2)
+        if col_frac.denominator != 1:
+            continue
+        grid_col = col_frac.numerator
+        if 0 <= grid_col <= cols:
+            result.append((grid_row, grid_col))
+    return tuple(result)
+
+
+@cache
+def _sealed_diagonal_pairs(
+    rows: int,
+    cols: int,
+    point_row: int,
+    point_col: int,
+    excluded_row: int,
+    excluded_col: int,
+) -> tuple[tuple[tuple[int, int], tuple[int, int]], ...]:
+    """返回格点四周两对斜向相邻的格子；含被排除格的那对不可用。
+
+    两颗雷斜向相邻（两雷夹角）时该格点被完全封死，视线不能穿过。
+    被检查的目标雷自身不参与封死（自己不能遮挡自己）。
+    """
+
+    def valid(cell: tuple[int, int]) -> bool:
+        row, col = cell
+        return (
+            0 <= row < rows
+            and 0 <= col < cols
+            and cell != (excluded_row, excluded_col)
+        )
+
+    upper_left = (point_row - 1, point_col - 1)
+    upper_right = (point_row - 1, point_col)
+    lower_left = (point_row, point_col - 1)
+    lower_right = (point_row, point_col)
+    pairs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    if valid(upper_left) and valid(lower_right):
+        pairs.append((upper_left, lower_right))
+    if valid(upper_right) and valid(lower_left):
+        pairs.append((upper_right, lower_left))
+    return tuple(pairs)
+
+
+def _corner_is_blocked(
+    board: Board,
+    board_key: str,
+    rows: int,
+    cols: int,
+    clue_row: int,
+    clue_col: int,
+    target_row: int,
+    target_col: int,
+    corner_index: int,
+) -> bool:
+    """判断 target 的第 corner_index 个角点是否被挡住。"""
+    corner_row, corner_col = _corner_points(target_row, target_col)[corner_index]
+    blocker_sets = _corner_blocker_sets(
+        rows, cols, clue_row, clue_col, target_row, target_col,
+    )
+    if any(
+        (blocker := board.get_pos(row, col, board_key)) is not None
+        and board.get_type(blocker, special="raw") == "F"
+        for row, col in blocker_sets[corner_index]
+    ):
+        return True
+
+    # 射线途经的格点若被两颗斜向相邻的雷封死，视线也不能穿过。
+    for grid_row, grid_col in _ray_grid_points(
+        rows, cols, clue_row, clue_col, corner_row, corner_col,
+    ):
+        for first, second in _sealed_diagonal_pairs(
+            rows, cols, grid_row, grid_col, target_row, target_col,
+        ):
+            a = board.get_pos(first[0], first[1], board_key)
+            b = board.get_pos(second[0], second[1], board_key)
+            if (
+                a is not None
+                and b is not None
+                and board.get_type(a, special="raw") == "F"
+                and board.get_type(b, special="raw") == "F"
+            ):
+                return True
+    return False
+
+
 def _is_fully_occluded(
     board: Board,
     clue: Position,
@@ -118,23 +234,13 @@ def _is_fully_occluded(
     board_key = clue.board_key
     size = board.get_config(board_key, "size")
     rows, cols = size.rows, size.cols
-    blocker_sets = _corner_blocker_sets(
-        rows, cols,
-        clue.row, clue.col,
-        target.row, target.col,
+    return all(
+        _corner_is_blocked(
+            board, board_key, rows, cols,
+            clue.row, clue.col, target.row, target.col, index,
+        )
+        for index in range(4)
     )
-    for blockers in blocker_sets:
-        if not blockers:
-            # 该角点没有任何雷能挡住，因此这个角点永远可见，target 不算完整挡住。
-            return False
-        if not any(
-            (blocker := board.get_pos(row, col, board_key)) is not None
-            and board.get_type(blocker, special="raw") == "F"
-            for row, col in blockers
-        ):
-            # 还有角点没有被挡住，target 至少部分可见。
-            return False
-    return True
 
 
 def _occlude_hidden_mines(board: Board, clue: Position) -> None:
@@ -184,7 +290,8 @@ class _OcclusionBoard:
     对雷变量 / 雷值命名空间 c：
         eff(c) = value(c)   当 c 仍有一点可见（至少一个角点没被挡住）
         eff(c) = 0          当 c 被完整挡住（四个角点全被其他雷挡住）
-    可见性只由其他雷决定，c 自身的雷不会遮挡自己。
+    可见性只由其他雷决定，c 自身的雷不会遮挡自己。两颗斜向相邻的雷
+    夹角封死格点时，途经该格点的射线同样被挡住。
     其余接口全部委托给原题板，因此可以直接复用 X 线索对象的约束构造逻辑。
     """
 
@@ -201,6 +308,7 @@ class _OcclusionBoard:
         self._center = center
         self._model = board.get_model()
         self._cache: dict[tuple[int, int, str | None, str], IntVar | None] = {}
+        self._sealed_cache: dict[tuple[int, int, str, int, int], IntVar | None] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._board, name)
@@ -224,6 +332,64 @@ class _OcclusionBoard:
         # 雷值规则会注册同名 type namespace；派生出来的计数变量不应被清零。
         return self._board.has_type_special(resolved)
 
+    def _sealed_var(
+        self,
+        grid_row: int,
+        grid_col: int,
+        excluded: Position,
+    ) -> IntVar | None:
+        """返回格点是否被两颗斜向相邻的雷封死；不可能封死时返回 None。
+
+        每个中间变量都与对应的雷变量严格双向等价，保证求解器不能把"实际
+        封死"的角点当成可见，也不能反过来制造不存在的封死。
+        """
+        key = (
+            grid_row, grid_col, excluded.board_key,
+            excluded.row, excluded.col,
+        )
+        if key in self._sealed_cache:
+            return self._sealed_cache[key]
+
+        size = self._board.get_config(excluded.board_key, "size")
+        pairs = _sealed_diagonal_pairs(
+            size.rows, size.cols,
+            grid_row, grid_col,
+            excluded.row, excluded.col,
+        )
+        if not pairs:
+            self._sealed_cache[key] = None
+            return None
+
+        pair_vars: list[IntVar] = []
+        for index, (first, second) in enumerate(pairs):
+            a = self._board.get_pos(first[0], first[1], excluded.board_key)
+            b = self._board.get_pos(second[0], second[1], excluded.board_key)
+            if a is None or b is None:
+                continue
+            var_a = self._board.get_variable(a, special="raw")
+            var_b = self._board.get_variable(b, special="raw")
+            if var_a is None or var_b is None:
+                continue
+            pair_var = self._model.new_bool_var(
+                f"1E@'/_seal_pair_{excluded.board_key}_{grid_row}_{grid_col}_{index}"
+            )
+            self._model.add_bool_and([var_a, var_b]).only_enforce_if(pair_var)
+            self._model.add(pair_var == 1).only_enforce_if([var_a, var_b])
+            pair_vars.append(pair_var)
+        if not pair_vars:
+            self._sealed_cache[key] = None
+            return None
+
+        sealed = self._model.new_bool_var(
+            f"1E@'/_sealed_{excluded.board_key}_{grid_row}_{grid_col}_"
+            f"ex{excluded.row}_{excluded.col}"
+        )
+        self._model.add_bool_or(pair_vars).only_enforce_if(sealed)
+        for pair_var in pair_vars:
+            self._model.add_implication(pair_var, sealed)
+        self._sealed_cache[key] = sealed
+        return sealed
+
     def _corner_blocker_vars(
         self,
         center: Position,
@@ -237,8 +403,9 @@ class _OcclusionBoard:
             center.row, center.col,
             pos.row, pos.col,
         )
+        corners = _corner_points(pos.row, pos.col)
         result: list[list[IntVar]] = []
-        for blockers in blocker_sets:
+        for index, blockers in enumerate(blocker_sets):
             vars_in_corner: list[IntVar] = []
             for row, col in sorted(blockers):
                 blocker = self._board.get_pos(row, col, pos.board_key)
@@ -247,6 +414,13 @@ class _OcclusionBoard:
                 var = self._board.get_variable(blocker, special="raw")
                 if var is not None:
                     vars_in_corner.append(var)
+            # 两雷夹角封死格点：射线途经这样的格点也看不到后面。
+            for grid_row, grid_col in _ray_grid_points(
+                rows, cols, center.row, center.col, *corners[index],
+            ):
+                sealed = self._sealed_var(grid_row, grid_col, pos)
+                if sealed is not None:
+                    vars_in_corner.append(sealed)
             result.append(vars_in_corner)
         return result
 
@@ -468,20 +642,23 @@ class Rule1EAtPrimeSlash(AbstractClueRule):
         "is fully seen only if all four of its corner rays are visible. Only a "
         "cell whose four corners are all blocked by other mines counts as fully "
         "occluded and is treated as a non-mine for that clue; a cell with any "
-        "visible part keeps its original state. The clue is the X clue under "
+        "visible part keeps its original state. Two diagonally adjacent mines "
+        "seal the grid point they share, and rays cannot pass through that "
+        "corner to the cells behind it. The clue is the X clue under "
         "this per-clue transformation."
     )
     doc.zh_CN = (
         "1E@'/:X。对于每个线索，以该线索为中心：视野按 1E@' 定义，"
         "四角射线全部可见才算完整看见；只有四个角点全部被其他雷挡住，"
         "该雷才算被完整挡住，在这一条线索中视为非雷；只要还有任意一点可见，"
-        "就仍然按原本的雷状态参与计算。不同线索格之间独立。"
+        "就仍然按原本的雷状态参与计算。两颗斜向相邻的雷夹角封死其共用的格点，"
+        "视线不能穿过该角看到后面的格子。不同线索格之间独立。"
     )
     author = ("NT", 2201963934)
     tags = ["Variant", "Local", "Number Clue", "Construction"]
     creation_time = "2026-12-02"
 
-    def __init__(self, board: Board = None, data: str | None = None) -> None:
+    def __init__(self, board: Board | None = None, data: str | None = None) -> None:
         super().__init__(board, data)
         self.board = board
         # 标准用法是 1E@'/:X；无参数时给出可验证的默认 X=V。
@@ -515,7 +692,7 @@ class Rule1EAtPrimeSlash(AbstractClueRule):
                 ))
         return board
 
-    def create_constraints(self, board: Board, switch) -> None:
+    def create_constraints(self, board: Board, switch: Switch) -> None:
         """所有实际约束都由线索对象 Value1EAtPrimeSlash 构造。"""
         return None
 
@@ -589,7 +766,7 @@ class Value1EAtPrimeSlash(AbstractClueValue):
         _occlude_hidden_mines(temp, self.pos)
         return self._x_clue().invalid(temp)
 
-    def create_constraints(self, board: Board, switch) -> None:
+    def create_constraints(self, board: Board, switch: Switch) -> None:
         model = board.get_model()
         s = switch.get(model, self)
 
