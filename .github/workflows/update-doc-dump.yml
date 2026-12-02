@@ -41,7 +41,7 @@ jobs:
           popd >/dev/null
 
           python -m pip install --upgrade pip
-          python -m pip install "${tmp_dir}/upstream"
+          python -m pip install "${tmp_dir}/upstream[image]"
 
           pushd "${tmp_dir}/upstream" >/dev/null
           python -m minesweepervariants list --json -F "${tmp_raw}"
