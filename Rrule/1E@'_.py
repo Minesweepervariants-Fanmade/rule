@@ -266,6 +266,20 @@ def _occlude_hidden_mines(board: Board, clue: Position) -> None:
         board.set_value(target, None)
 
 
+def _reconstruct_x_rule(
+    board: Board,
+    rule: str,
+    rule_data: str | None,
+) -> AbstractClueRule:
+    """按保存的规则数据重建 X 规则对象。"""
+    from minesweepervariants.impl.impl_obj import get_rule
+
+    xrule = get_rule(rule)(board=board, data=rule_data)
+    if not isinstance(xrule, AbstractClueRule):
+        raise ValueError(f"[1E@'/] 无法重建线索规则 [{rule}]")
+    return xrule
+
+
 def _reconstruct_x_clue(
     pos: Position | None,
     rule: str,
@@ -309,6 +323,12 @@ class _OcclusionBoard:
         self._model = board.get_model()
         self._cache: dict[tuple[int, int, str | None, str], IntVar | None] = {}
         self._sealed_cache: dict[tuple[int, int, str, int, int], IntVar | None] = {}
+        # X 规则在 rule 级 create_constraints 中注册的辅助变量（如 2A 的
+        # ID_2A / COUNT_2A）必须按线索隔离：它们依赖该线索遮挡后的雷型，
+        # 不能写到共享的原题板上，否则不同线索会互相覆盖。
+        self._special_vars: dict[
+            str, dict[tuple[str, int, int], IntVar]
+        ] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._board, name)
@@ -321,6 +341,24 @@ class _OcclusionBoard:
 
     def __contains__(self, item: str) -> bool:
         return item in self._board
+
+    def register_variable_special(
+        self, name: str, pos: Position, var: IntVar,
+    ) -> None:
+        """把 X 规则的辅助变量保存在代理内部，避免不同线索互相覆盖。"""
+        self._special_vars.setdefault(name, {})[
+            (pos.board_key, pos.col, pos.row)
+        ] = var
+
+    def has_variable_special(self, name: str) -> bool:
+        return name in self._special_vars or self._board.has_variable_special(name)
+
+    def _proxy_special_var(
+        self, pos: Position, name: str,
+    ) -> IntVar | None:
+        return self._special_vars.get(name, {}).get(
+            (pos.board_key, pos.col, pos.row)
+        )
 
     def _resolve_special(self, special: str) -> str:
         return special or self._board.default_special
@@ -510,7 +548,12 @@ class _OcclusionBoard:
         return eff
 
     def get_variable(self, pos: Position, special: str = "") -> IntVar | None:
-        return self._effective_var(pos, special)
+        resolved = self._resolve_special(special)
+        if resolved != "raw":
+            var = self._proxy_special_var(pos, resolved)
+            if var is not None:
+                return var
+        return self._effective_var(pos, resolved)
 
     def batch(
         self,
@@ -521,7 +564,10 @@ class _OcclusionBoard:
         **kwargs: Any,
     ) -> list[Any]:
         special = kwargs.get("special", args[0] if args else "")
-        if mode in ("var", "variable") and self._is_mine_value_special(special):
+        if mode in ("var", "variable") and (
+            self._is_mine_value_special(special)
+            or special in self._special_vars
+        ):
             result: list[Any] = []
             for pos in positions:
                 if drop_none and not self._board.in_bounds(pos):
@@ -544,7 +590,10 @@ class _OcclusionBoard:
         **kwargs: Any,
     ) -> Iterator[tuple[Position, Any]]:
         special = kwargs.get("special", args[0] if args else "")
-        if mode in ("var", "variable") and self._is_mine_value_special(special):
+        if mode in ("var", "variable") and (
+            self._is_mine_value_special(special)
+            or special in self._special_vars
+        ):
             for pos in self._board(target, mode="pos", key=key):
                 var = self.get_variable(pos, cast(str, special))
                 if var is not None:
@@ -774,4 +823,17 @@ class Value1EAtPrimeSlash(AbstractClueValue):
         from minesweepervariants.impl.rule.sharpRule.Csharp import FakeSwitch
 
         proxy = _OcclusionBoard(board, self.pos)
+        # 某些 X 规则（如 2A）会在 rule 级 create_constraints 中注册并约束
+        # 辅助变量（区域编号 / 区域面积等），这些变量必须基于本线索遮挡后的
+        # 雷型、在本代理内单独构造，否则线索约束会引用到无约束的共享变量。
+        from minesweepervariants.abs.rule import AbstractRule
+        from minesweepervariants.impl.impl_obj import get_rule
+
+        if (
+            get_rule(self.rule).create_constraints
+            is not AbstractRule.create_constraints
+        ):
+            _reconstruct_x_rule(board, self.rule, self.rule_data).create_constraints(
+                proxy, FakeSwitch(s)
+            )
         self._x_clue().create_constraints(proxy, FakeSwitch(s))
