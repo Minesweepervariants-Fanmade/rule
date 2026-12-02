@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding:utf-8 -*-
 """
-[1E@'/] 遮挡: 1E@'/:X 把 X 线索改造成"被雷挡住的格子视为非雷"的版本。
+[1E@'/] 遮挡: 1E@'/:X 把 X 线索改造成"被雷完整挡住的格子视为非雷"的版本。
 
 对每个线索格 p，视野定义与 [1E@'] 完全一致：一个格子的四个角点必须都能从 p
-沿直线看到（途中不被雷阻挡），该格子才算"完整看见"；只要任一角点的射线被雷
-挡住，该格子就"不可完整看见"，也就是被雷挡住。在本规则中，对线索 p 的计算
-而言，被雷挡住（不可完整看见）的格子视为非雷（即使它在答案中其实是雷）。
-不同线索格之间彼此独立。
+沿直线看到（途中不被雷阻挡），该格子才算"完整看见"。只有四个角点全部被雷
+挡住时，该格子才算"被完整挡住"；只要还有任意一个角点可见，就仍然按原本的
+雷状态参与计算。在本规则中，对线索 p 的计算而言，被完整挡住的格子视为非雷
+（即使它在答案中其实是雷）。不同线索格之间彼此独立。
 
 线索的展示与约束都使用 X 规则在这份"逐线索独立遮挡后的雷型"下的线索值。
 与 [F/] 一样，支持任意右线线索：保存的是 X 线索对象的完整数据，而不是只保存
@@ -79,7 +79,7 @@ def _corner_blocker_sets(
     """返回 target 四个角点各自对应的单雷阻挡集合。
 
     一个格子被"完整看见"，当且仅当它的四个角点都能从 clue 看到（1E@' 的
-    定义）；只要任一角点被挡住，该格子就"不可完整看见"，即被遮挡。
+    定义）；只有当四个角点全部被挡住时，该格子才算"被完整挡住"。
     对每个角点，`_ray_blockers` 给出"只要其中任一格是雷就会挡住该角点"的集合。
 
     注意必须排除 target 自身：格子自己的雷会挡住它最远角的射线，但"自己挡住
@@ -99,12 +99,12 @@ def _corner_blocker_sets(
     return tuple(result)
 
 
-def _is_occluded(
+def _is_fully_occluded(
     board: Board,
     clue: Position,
     target: Position,
 ) -> bool:
-    """在答案题板上判断 target 是否被其他雷挡住（任一角点被挡即可）。"""
+    """在答案题板上判断 target 是否被其他雷完整挡住（四个角点全被挡）。"""
     board_key = clue.board_key
     size = board.get_config(board_key, "size")
     rows, cols = size.rows, size.cols
@@ -115,22 +115,22 @@ def _is_occluded(
     )
     for blockers in blocker_sets:
         if not blockers:
-            # 该角点没有任何雷能挡住，因此这个角点永远可见。
-            continue
-        if any(
+            # 该角点没有任何雷能挡住，因此这个角点永远可见，target 不算完整挡住。
+            return False
+        if not any(
             (blocker := board.get_pos(row, col, board_key)) is not None
             and board.get_type(blocker, special="raw") == "F"
             for row, col in blockers
         ):
-            # 只要有一个角点被挡住，target 就不可完整看见。
-            return True
-    return False
+            # 还有角点没有被挡住，target 至少部分可见。
+            return False
+    return True
 
 
 def _occlude_hidden_mines(board: Board, clue: Position) -> None:
-    """就地删除 board 中相对 clue 被遮挡（不可完整看见）的雷。
+    """就地删除 board 中相对 clue 被完整挡住的雷。
 
-    必须先对原始雷型一次性求出"被遮挡"的集合，再统一删除；否则逐个删除
+    必须先对原始雷型一次性求出"被完整挡住"的集合，再统一删除；否则逐个删除
     会改变后续判定所依赖的雷型，而约束侧是同时对原始雷型取反的，二者会不一致。
     """
     board_key = clue.board_key
@@ -144,7 +144,7 @@ def _occlude_hidden_mines(board: Board, clue: Position) -> None:
                 continue
             if board.get_type(target, special="raw") != "F":
                 continue
-            if _is_occluded(board, clue, target):
+            if _is_fully_occluded(board, clue, target):
                 hidden.append(target)
     for target in hidden:
         board.set_value(target, None)
@@ -172,8 +172,8 @@ class _OcclusionBoard:
     题板代理：把原始雷变量替换成"相对 center 被遮挡后"的有效变量。
 
     对雷变量 / 雷值命名空间 c：
-        eff(c) = value(c)   当 c 完整可见（四个角点都没被其他雷挡住）
-        eff(c) = 0          当 c 的任一角点射线被其他雷挡住
+        eff(c) = value(c)   当 c 仍有一点可见（至少一个角点没被挡住）
+        eff(c) = 0          当 c 被完整挡住（四个角点全被其他雷挡住）
     可见性只由其他雷决定，c 自身的雷不会遮挡自己。
     其余接口全部委托给原题板，因此可以直接复用 X 线索对象的约束构造逻辑。
     """
@@ -246,15 +246,17 @@ class _OcclusionBoard:
         pos: Position,
         raw_var: IntVar,
     ) -> IntVar:
-        """返回 1 表示 pos 是雷且没有被其他雷挡住（至少一角可见）。"""
+        """返回 1 表示 pos 是雷且没有被其他雷完整挡住。"""
         corner_vars = self._corner_blocker_vars(center, pos)
 
         # corner_blocked[c] 为真，当且仅当第 c 个角点被某颗雷挡住。
+        # 只要有一个角点没有任何雷能挡住，pos 就永远至少部分可见，
+        # 不可能被"完整挡住"，直接使用原始雷变量即可。
+        if any(not blocker_vars for blocker_vars in corner_vars):
+            return raw_var
+
         corner_blocked: list[IntVar] = []
         for index, blocker_vars in enumerate(corner_vars):
-            if not blocker_vars:
-                # 该角点没有任何雷能挡住，永远可见。
-                continue
             blocked = self._model.new_bool_var(
                 f"1E@'/_corner_blocked_{pos.board_key}_{center.row}_{center.col}"
                 f"_{pos.row}_{pos.col}_{index}"
@@ -268,31 +270,23 @@ class _OcclusionBoard:
                 self._model.add_implication(var, blocked)
             corner_blocked.append(blocked)
 
-        if not corner_blocked:
-            # 四个角点都无法被挡住，pos 永远完整可见。
-            return raw_var
-
-        # occluded 为真，当且仅当至少一个角点被挡住（不可完整看见）。
-        occluded = self._model.new_bool_var(
-            f"1E@'/_occluded_{pos.board_key}_{center.row}_{center.col}"
+        # fully_blocked 为真，当且仅当四个角点全部被挡住。
+        fully_blocked = self._model.new_bool_var(
+            f"1E@'/_fully_blocked_{pos.board_key}_{center.row}_{center.col}"
             f"_{pos.row}_{pos.col}"
         )
-        # occluded 与 OR(corner_blocked) 必须严格等价：
-        #   occluded => 至少一个角点被挡住
-        #   任一角点被挡住 => occluded
-        self._model.add_bool_or(corner_blocked).only_enforce_if(occluded)
-        for var in corner_blocked:
-            self._model.add_implication(var, occluded)
+        self._model.add_bool_and(corner_blocked).only_enforce_if(fully_blocked)
+        self._model.add(fully_blocked == 1).only_enforce_if(corner_blocked)
 
         active = self._model.new_bool_var(
             f"1E@'/_active_{pos.board_key}_{center.row}_{center.col}_"
             f"{pos.row}_{pos.col}"
         )
-        self._model.add_bool_and([raw_var, occluded.Not()]).only_enforce_if(
+        self._model.add_bool_and([raw_var, fully_blocked.Not()]).only_enforce_if(
             active
         )
         self._model.add(active == 1).only_enforce_if(
-            [raw_var, occluded.Not()]
+            [raw_var, fully_blocked.Not()]
         )
         return active
 
@@ -461,16 +455,17 @@ class Rule1EAtPrimeSlash(AbstractClueRule):
     name.zh_CN = "完整视野遮挡"  # pyright: ignore[reportAttributeAccessIssue]
     doc = (
         "1E@'/:X. For every clue, the sight definition is that of 1E@': a cell "
-        "is fully seen only if all four of its corner rays are visible. A mine "
-        "that cannot be fully seen (at least one corner ray is blocked by "
-        "another mine) counts as a non-mine for that clue only. The clue is the "
-        "X clue under this per-clue transformation."
+        "is fully seen only if all four of its corner rays are visible. Only a "
+        "cell whose four corners are all blocked by other mines counts as fully "
+        "occluded and is treated as a non-mine for that clue; a cell with any "
+        "visible part keeps its original state. The clue is the X clue under "
+        "this per-clue transformation."
     )
     doc.zh_CN = (
         "1E@'/:X。对于每个线索，以该线索为中心：视野按 1E@' 定义，"
-        "四角射线全部可见才算完整看见；只要任一角点的射线被其他雷挡住，"
-        "该雷就不可完整看见，在这一条线索中视为非雷。"
-        "不同线索格之间独立。"
+        "四角射线全部可见才算完整看见；只有四个角点全部被其他雷挡住，"
+        "该雷才算被完整挡住，在这一条线索中视为非雷；只要还有任意一点可见，"
+        "就仍然按原本的雷状态参与计算。不同线索格之间独立。"
     )
     author = ("NT", 2201963934)
     tags = ["Variant", "Local", "Number Clue", "Construction"]
