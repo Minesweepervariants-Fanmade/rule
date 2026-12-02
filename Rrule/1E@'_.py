@@ -9,12 +9,16 @@
 雷状态参与计算。在本规则中，对线索 p 的计算而言，被完整挡住的格子视为非雷
 （即使它在答案中其实是雷）。不同线索格之间彼此独立。
 
+注意"有一点可见"与"被挡住一点"不同：前者是至少一个角点仍可见，此时保持
+原雷状态；后者是至少一个角点被挡，并不足以把该格视为非雷。另外，判断某个
+雷是否被挡住时不计入它自身——自己不能遮挡自己。
+
 线索的展示与约束都使用 X 规则在这份"逐线索独立遮挡后的雷型"下的线索值。
 与 [F/] 一样，支持任意右线线索：保存的是 X 线索对象的完整数据，而不是只保存
 一个数字。
 
 作者:NT (2201963934)
-最后编辑时间:2026-12-02
+最后编辑时间:2026-12-02 14:38:20
 """
 
 from __future__ import annotations
@@ -104,7 +108,13 @@ def _is_fully_occluded(
     clue: Position,
     target: Position,
 ) -> bool:
-    """在答案题板上判断 target 是否被其他雷完整挡住（四个角点全被挡）。"""
+    """在答案题板上判断 target 是否被其他雷完整挡住（四个角点全被挡）。
+
+    只有雷才谈得上"被遮挡后视为非雷"，因此非雷格一律返回 False。
+    """
+    if board.get_type(target, special="raw") != "F":
+        return False
+
     board_key = clue.board_key
     size = board.get_config(board_key, "size")
     rows, cols = size.rows, size.cols
