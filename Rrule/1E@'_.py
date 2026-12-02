@@ -22,7 +22,7 @@
 一个数字。
 
 作者:NT (2201963934)
-最后编辑时间:2026-12-02 19:22:04
+最后编辑时间:2026-12-02 20:49:44
 """
 
 from __future__ import annotations
@@ -765,6 +765,16 @@ class Value1EAtPrimeSlash(AbstractClueValue):
         self.rule_data = rule_data
         if value_data is None and count is not None:
             value_data = {**_DEFAULT_VALUE_DATA, "data": count}
+            # 参数 X 可以是任意右线规则（如 2A）；这些规则的线索值模板
+            # 除了 data 外还需要 value_type（如 2A 的区域/分组类型）。
+            # 构造线索值时必须保留该模板，否则 X=2A 会被 Value2A.from_json
+            # 拒绝（缺少 value_type）。
+            from minesweepervariants.impl.impl_obj import get_rule
+
+            x_rule = get_rule(self.rule)(board=None, data=self.rule_data)
+            x_flag = getattr(x_rule, "flag", None)
+            if isinstance(x_flag, int):
+                value_data["value_type"] = x_flag
         self.value = Data1EAtPrimeSlash(pos, rule, rule_data, value_data)
 
     @property
