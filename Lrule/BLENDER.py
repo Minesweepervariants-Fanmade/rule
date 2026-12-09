@@ -246,4 +246,6 @@ bpy.ops.render.render(write_still=True)
 
     def create_constraints(self, board, switch) -> None:
         """无约束，不添加任何 CP-SAT 约束。"""
+        model = board.get_model()
+        switch.get(model, self)
         return
