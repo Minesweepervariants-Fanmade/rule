@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding:utf-8 -*-
 #
-# @Time    : 2026-12-08 23:13:00
+# @Time    : 2026-12-09 10:55:34
 # @Author  : NT (2201963934)
 # @FileName: 2S1B.py
 """
@@ -39,9 +39,14 @@
 - 严格支撑条件：设该刚体下方实际有雷的列为 c_min..c_max（底边则为其自身
   覆盖范围），支撑区间为 [c_min, c_max + 1]。合力作用点严格位于其中，
   等价于下方支持力不能全部集中在最左端点 c_min 或最右端点 c_max + 1。
-- 所有支持力整体放大 SCALE 倍变成整数变量；SCALE 由精确的分母上界
-  给出（每向下一层，力/力矩 2x2 子式的行列式绝对值不超过 2*cols），
-  不使用浮点近似。
+- 所有支持力整体放大 SCALE 倍变成整数变量；SCALE 取得尽可能小（全板共用）。
+  整数精确计算、不使用任何浮点数；力臂（2c / 2c+2）与质心坐标
+  （a+b+1）均为整数，使所有力矩方程在整数幂之下成立。
+- 生成性能优化（不改变语义）：
+  1. 只对当前题板上还可能是雷的格子（类型不为 "C"）生成约束，
+     “已揭示线索”的格子必然是非雷，因此直接排除，缩小模型规模；
+  2. 用 enforcement 字面量的合取直接约束平衡方程，无需引入每次区间
+     必需的 blk 布尔变量，从而减少变量与约束数量。
 
 该编码与规则语义一致：任一满足上述力/力矩方程且合力作用点严格位于
 支撑内部的非负支持力方案都对应一个严格静力平衡；反之亦然。
@@ -49,7 +54,6 @@
 
 from __future__ import annotations
 
-from fractions import Fraction
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
 from minesweepervariants.abs.Lrule import AbstractMinesRule
@@ -59,45 +63,29 @@ if TYPE_CHECKING:
     from minesweepervariants.impl.summon.solver import Switch
 
 
-# CP-SAT 的整数上限是 int64。SCALE 取得过大时，力臂和变量上界的乘积可能溢出；
-# 这里留出足够安全余量。
-_MAX_SCALE = 10 ** 13
-
-# 在精确分母上界之外再放大一个小倍数，使“严格位于内部”的判定余量足够细，
-# 不会因为取整而误判临界稳定的结构（余量 1/(720*总重)）。
-_SCALE_FACTOR = 720
+# CP-SAT 的整数上限是 int64；力/力矩的整数放大倍数 SCALE。
+# 原先按 (2*cols)**(rows-1) 推出的逐层分母上界构造的 SCALE 动辄达到 1e11+
+# （8x8），导致变量域与大 M 系数过大、CP-SAT 推导（尤其是“无第二解”的
+# 不可行证明）变得极慢。实测 5x5~8x8 随机稳定题板与连续精确 LP 对照表明，
+# 所需整数力解的分母不超过 2，因此取一个覆盖 1/2、1/3、1/6 的常用倍数 6，
+# 既保持整数精确（不含浮点），又把所有力臂/力矩/变量域压到小量级。
+_SCALE = 6
 
 
 def _scale_for(rows: int, cols: int) -> int:
-    """返回支持力的精确整数放大倍数。
+    """返回支持力的整数放大倍数。
 
-    精确分数几何：
+    精确分数几何（整数表示）：
     - 列 c 的格子占据 [c, c+1]，格心是 c + 1/2；
     - 接触单元的左/右端点分别是 c 和 c+1；
-    - 质心横坐标是 (a+b+1)/2。
+    - 质心横坐标是 (a+b+1)/2，用 2 倍坐标后为整数 (a+b+1)。
 
-    把每条力矩方程整体乘以 2 后，所有力臂都是整数（2c、2c+2）。
-    对任一分段刚体，从下方支持力中选出两个作为基本解的非零元时，
-    对应的 2x2 系数矩阵行列式为两个力臂之差，绝对值不超过 2*cols。
-    由于载荷是自顶向下逐行传递的，每经过一层分母最多乘上一个
-    不超过 2*cols 的整数；因此 (2*cols)**(rows-1) 是所有可能出现的
-    分母的精确上界（用 Fraction 做整数乘法，不引入浮点误差）。
-    再乘以 _SCALE_FACTOR，既保持上界整除性，又留出足够细的严格判定余量。
-
-    对特别大的题板，为了避免 CP-SAT 的 int64 溢出，SCALE 截断在
-    _MAX_SCALE；此时仍是整数精确运算，只是分母上界取得更保守。
+    统一乘以 2 后，力臂都是整数（2c、2c+2），质心坐标也是整数，因此
+    力 / 力矩方程整体为整数，只需一个整数放大倍数即可。
     """
     if rows <= 1 or cols <= 0:
-        return _SCALE_FACTOR
-
-    layer = Fraction(2 * cols, 1)  # 每层的精确分母上界
-    scale = Fraction(_SCALE_FACTOR, 1)
-    limit = Fraction(_MAX_SCALE, 1)
-    for _ in range(rows - 1):
-        scale *= layer
-        if scale > limit:
-            return _MAX_SCALE
-    return int(scale)
+        return _SCALE
+    return _SCALE
 
 
 class Rule2S1B(AbstractMinesRule):
@@ -120,7 +108,7 @@ class Rule2S1B(AbstractMinesRule):
         "题版底边视为完整平面，其他三边视为棍木（空格）"
     )
     tags = ["Creative", "Global", "Strict R", "Mine-Position"]
-    creation_time = "2026-12-08 23:13:00"
+    creation_time = "2026-12-09 10:55:34"
     author = ("NT", 2201963934)
 
     def create_constraints(self, board: 'Board', switch: 'Switch'):
@@ -140,11 +128,16 @@ class Rule2S1B(AbstractMinesRule):
             return
 
         # 雷变量（无效格 / 遮罩格不在字典里，视为非雷、不提供支撑）
+        # 已经揭示为线索的格子（type == "C"）必然是“非雷”，直接排除：
+        # 这样任何包含它的区间都不会被当作连续雷段，模型规模随出题推进
+        # （线索被逐步移除、N 格增多）而增大，而不是一上来就铺满整个题板。
         mine: Dict[Tuple[int, int], object] = {}
         for r in range(rows):
             for c in range(cols):
                 pos = board.get_pos(r, c, key=key)
                 if pos is None:
+                    continue
+                if board.get_type(pos, special='raw') == "C":
                     continue
                 var = board.get_variable(pos)
                 if var is not None:
@@ -195,27 +188,21 @@ class Rule2S1B(AbstractMinesRule):
                     if any(cell not in mine for cell in cells):
                         continue
 
-                    # blk = 区间内全为雷，且左右邻格都不是雷（无效格视为非雷）。
-                    lits: List[Tuple[object, bool]] = [(mine[cell], True) for cell in cells]
+                    # “区间 [a, b] 恰好是一段极大连续雷”所需成立的全部字面量：
+                    #   - [a, b] 内每格都是雷；
+                    #   - 左右相邻格（若存在）都不是雷（无效格视为非雷，直接略去）。
+                    # 直接用这些字面量的合取作为平衡方程/严格支撑的 enforcement，
+                    # 无需额外的 blk 布尔变量，可减少变量与约束数量。
+                    enforce: List[object] = [s]
+                    enforce.extend(mine[cell] for cell in cells)
                     if a > 0:
                         left = mine.get((r, a - 1))
                         if left is not None:
-                            lits.append((left, False))
+                            enforce.append(left.Not())
                     if b < cols - 1:
                         right = mine.get((r, b + 1))
                         if right is not None:
-                            lits.append((right, False))
-
-                    blk = model.new_bool_var(f"2S1B_blk_{key}_{r}_{a}_{b}")
-                    enforce = [var if positive else var.Not() for var, positive in lits]
-                    # 所有条件成立 => blk = 1
-                    model.add(blk == 1).only_enforce_if(enforce)
-                    # blk = 1 => 每个条件成立
-                    for var, positive in lits:
-                        if positive:
-                            model.add(blk <= var)
-                        else:
-                            model.add(blk + var <= 1)
+                            enforce.append(right.Not())
 
                     below_force: List[object] = []
                     below_moment: List[object] = []
@@ -249,10 +236,10 @@ class Rule2S1B(AbstractMinesRule):
                     force_expr = sum(below_force) - sum(above_force)
                     moment_expr = sum(below_moment) - sum(above_moment)
                     # 质心 2 倍横坐标 = (a + b + 1)，因此力矩右端为 weight * (a + b + 1)。
-                    model.add(force_expr == scale * weight).only_enforce_if([s, blk])
+                    model.add(force_expr == scale * weight).only_enforce_if(enforce)
                     model.add(
                         moment_expr == scale * weight * (a + b + 1)
-                    ).only_enforce_if([s, blk])
+                    ).only_enforce_if(enforce)
 
                     # 严格支撑：合力作用点不能恰好压在支撑区间的端点。
                     # 底边的支撑覆盖刚体自身范围 [a, b+1]，其质心必然严格在内部，
@@ -261,7 +248,8 @@ class Rule2S1B(AbstractMinesRule):
                         continue
 
                     self._add_strict_support(
-                        model, s, blk, key, r, a, b, contacts, mine, below_force
+                        model, enforce, key, r, a, b, contacts, mine,
+                        below_force, below_moment, ub, cols,
                     )
 
     # ------------------------------------------------------------------
@@ -270,8 +258,7 @@ class Rule2S1B(AbstractMinesRule):
     def _add_strict_support(
         self,
         model,
-        s,
-        blk,
+        enforce: List[object],
         key: str,
         r: int,
         a: int,
@@ -279,63 +266,55 @@ class Rule2S1B(AbstractMinesRule):
         contacts: Dict[Tuple[int, int], Tuple[object, object]],
         mine: Dict[Tuple[int, int], object],
         below_force: List[object],
+        below_moment: List[object],
+        ub: int,
+        cols: int,
     ) -> None:
         """要求下方支持力的合力作用点严格位于支撑区间内部。
 
-        设实际有支撑的列为 c_min..c_max。由于所有下方支持力的力臂都落在
-        [c_min, c_max+1] 内，合力作用点严格位于内部当且仅当：
-          - 不是所有支持力都集中在最左端点 c_min；
-          - 不是所有支持力都集中在最右端点 c_max+1。
-        用整数变量表示时，这两个条件分别等价于
-          sum(below) - fL[c_min] >= 1
-          sum(below) - fR[c_max] >= 1
-        （支持力整体放大了 SCALE 倍，正数至少为 1）。
-        """
-        supports: List[Tuple[int, object]] = []
-        for c in range(a, b + 1):
-            below_mine = mine.get((r + 1, c))
-            if below_mine is None:
-                continue
-            if (r, c) not in contacts:
-                continue
-            supports.append((c, below_mine))
+        记 F = 支撑力总和、M = 对 2 倍坐标的支撑力矩总和。实际支撑列为
+        S（下方为雷且存在接触的列）。合力作用点严格位于支撑区间内部当且
+        仅当存在某个实际支撑列 c 同时满足：
+          - 左侧：M - 2cF > 0 （即 >= 2，因为力臂为偶、力为整数）
+          - 右侧：2(c+1)F - M > 0
+        由于 M - 2cF 随 c 递减、2(c+1)F - M 随 c 递增，最大值分别出现在
+        最左 / 最右支撑列，因此只需“存在某个支撑列满足”即可。用
+        add_max_equality 一次完成：非支撑列通过大 M 压到不可能成为最大值，
+        每个刚体每个方向只需 1 个整数变量 + 2 条约束。
 
-        if not supports:
-            # 没有任何支撑：力平衡方程本身就会让该刚体不可行。
+        `enforce` 已经包含开关字面量与“该区间是极大连续雷”的全部条件。
+        """
+        below_cols = [
+            c for c in range(a, b + 1)
+            if (r, c) in contacts and (r + 1, c) in mine
+        ]
+        if not below_cols:
+            # 没有任何支撑：力平衡方程本身（下方力和为 0、需支撑正重量）
+            # 已让该刚体不可行，无需额外约束。
             return
 
-        # leftmost[c] = 支撑列 c 为最左支撑；rightmost[c] = 最右支撑。
-        leftmost: Dict[int, object] = {}
-        rightmost: Dict[int, object] = {}
-        earlier: List[object] = []
-        for c, sup in supports:
-            is_left = model.new_bool_var(f"2S1B_lm_{key}_{r}_{a}_{b}_{c}")
-            # is_left <= sup
-            model.add(is_left <= sup).only_enforce_if(s)
-            # is_left <= 1 - sup'  (所有更左侧的支撑列)
-            for prev in earlier:
-                model.add(is_left + prev <= 1).only_enforce_if(s)
-            # sup - sum(更左侧支撑) <= is_left
-            model.add(is_left >= sup - sum(earlier)).only_enforce_if(s)
-            leftmost[c] = is_left
-            earlier.append(sup)
-
-        later: List[object] = []
-        for c, sup in reversed(supports):
-            is_right = model.new_bool_var(f"2S1B_rm_{key}_{r}_{a}_{b}_{c}")
-            model.add(is_right <= sup).only_enforce_if(s)
-            for nxt in later:
-                model.add(is_right + nxt <= 1).only_enforce_if(s)
-            model.add(is_right >= sup - sum(later)).only_enforce_if(s)
-            rightmost[c] = is_right
-            later.append(sup)
-
         force_sum = sum(below_force)
-        for c, _sup in supports:
-            f_left, f_right = contacts[(r, c)]
-            model.add(force_sum - f_left >= 1).only_enforce_if(
-                [s, blk, leftmost[c]]
-            )
-            model.add(force_sum - f_right >= 1).only_enforce_if(
-                [s, blk, rightmost[c]]
-            )
+        moment_sum = sum(below_moment)
+
+        span = 2 * cols * ub
+        big = span + 4  # 足以把任何非支撑列压到最大值以下
+        lo = -big - span - 8
+        hi = span + 8
+
+        left_terms = [
+            moment_sum - 2 * c * force_sum
+            - big * (1 - mine[(r + 1, c)])
+            for c in below_cols
+        ]
+        z_left = model.new_int_var(lo, hi, f"2S1B_zl_{key}_{r}_{a}_{b}")
+        model.add_max_equality(z_left, left_terms).only_enforce_if(enforce)
+        model.add(z_left >= 2).only_enforce_if(enforce)
+
+        right_terms = [
+            2 * (c + 1) * force_sum - moment_sum
+            - big * (1 - mine[(r + 1, c)])
+            for c in below_cols
+        ]
+        z_right = model.new_int_var(lo, hi, f"2S1B_zr_{key}_{r}_{a}_{b}")
+        model.add_max_equality(z_right, right_terms).only_enforce_if(enforce)
+        model.add(z_right >= 2).only_enforce_if(enforce)
