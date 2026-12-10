@@ -69,10 +69,11 @@ scene = bpy.context.scene
 screen = bpy.data.objects.get("Screen")
 if screen is not None:
     screen.scale.x = aspect
-# 模板里的独立扫描线面片位于屏幕后方，改为在屏幕材质内生成扫描线
+# 隐藏模板单独的扫描线面片，改为在屏幕材质内注入扫描线（跟随曲面）
 scanlines = bpy.data.objects.get("Scanlines")
 if scanlines is not None:
     scanlines.hide_render = True
+    scanlines.hide_viewport = True
 
 if crt_mat is not None and crt_mat.node_tree is not None:
     nt = crt_mat.node_tree
@@ -80,8 +81,10 @@ if crt_mat is not None and crt_mat.node_tree is not None:
     links = nt.links
     principled = nodes.get("Principled BSDF")
     if principled is not None:
-        principled.inputs["Roughness"].default_value = %(roughness)s
-        principled.inputs["Emission Strength"].default_value = %(emission)s
+        if "Roughness" in principled.inputs:
+            principled.inputs["Roughness"].default_value = %(roughness)s
+        if "Emission Strength" in principled.inputs:
+            principled.inputs["Emission Strength"].default_value = %(emission)s
 
         texcoord = nodes.new("ShaderNodeTexCoord")
         mapping = nodes.new("ShaderNodeMapping")
@@ -90,25 +93,54 @@ if crt_mat is not None and crt_mat.node_tree is not None:
         mix = nodes.new("ShaderNodeMix")
 
         mapping.inputs["Scale"].default_value = (1.0, 1.0, %(freq)s)
-        wave.wave_type = 'BANDS'
-        wave.bands_direction = 'Z'
-        wave.wave_profile = 'SAW'
-        ramp.color_ramp.elements[0].position = 0.45
-        ramp.color_ramp.elements[1].position = 0.55
+        try:
+            wave.wave_type = 'BANDS'
+            wave.bands_direction = 'Z'
+            wave.wave_profile = 'SAW'
+        except Exception:
+            pass
+        # dark scanlines: ramp outputs dark/bright stripes
+        ramp.color_ramp.elements[0].position = 0.35
+        ramp.color_ramp.elements[0].color = (0.65, 0.65, 0.65, 1.0)
+        ramp.color_ramp.elements[1].position = 0.65
+        ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+
         mix.data_type = 'RGBA'
         mix.blend_type = 'MULTIPLY'
-        mix.inputs[0].default_value = 1.0
+        # Factor
+        if "Factor" in mix.inputs:
+            mix.inputs["Factor"].default_value = 1.0
+        else:
+            mix.inputs[0].default_value = 1.0
 
-        links.new(texcoord.outputs["Object"], mapping.inputs["Vector"])
+        # connect mapping -> wave
+        if "Object" in texcoord.outputs:
+            links.new(texcoord.outputs["Object"], mapping.inputs["Vector"])
+        else:
+            links.new(texcoord.outputs[3], mapping.inputs["Vector"])
         links.new(mapping.outputs["Vector"], wave.inputs["Vector"])
-        links.new(wave.outputs["Color"], ramp.inputs["Factor"])
-        links.new(tex_node.outputs["Color"], mix.inputs[6])
-        links.new(ramp.outputs["Color"], mix.inputs[7])
+        # wave -> ramp
+        wave_fac = wave.outputs.get("Fac") or wave.outputs.get("Factor") or wave.outputs[0]
+        ramp_fac = ramp.inputs.get("Fac") or ramp.inputs.get("Factor") or ramp.inputs[0]
+        links.new(wave_fac, ramp_fac)
+
+        # mix inputs A/B for RGBA in Blender 4/5
+        a_sock = mix.inputs.get("A") if "A" in mix.inputs else None
+        b_sock = mix.inputs.get("B") if "B" in mix.inputs else None
+        if a_sock is None:
+            a_sock = mix.inputs[6]
+        if b_sock is None:
+            b_sock = mix.inputs[7]
+        links.new(tex_node.outputs["Color"], a_sock)
+        links.new(ramp.outputs["Color"], b_sock)
+
+        out_sock = mix.outputs.get("Result") if "Result" in mix.outputs else mix.outputs[2]
         for name in ("Base Color", "Emission Color"):
-            sock = principled.inputs[name]
-            for link in list(sock.links):
-                links.remove(link)
-            links.new(mix.outputs[2], sock)
+            if name in principled.inputs:
+                sock = principled.inputs[name]
+                for link in list(sock.links):
+                    links.remove(link)
+                links.new(out_sock, sock)
 
 # 降低反光，避免屏幕中央出现刺眼的高光
 light = bpy.data.objects.get("Light")
