@@ -9,12 +9,11 @@
 每行每列有且仅有一个特殊的非雷格子（副版标记同2L）。
 该格线索满足其其他规则（如V：八邻雷数），同时表示该格在正左下方或正右下方
 能看见的非雷格数量（计算时包括自身），遇到雷和边界会阻挡视野。
-所有特殊格子的视野方向全局统一（生成时默认固定为右下）。
+所有特殊格子的视野方向全局统一，方向由解题者自行确认。
 """
 
 from ....abs.Lrule import AbstractMinesRule
 from minesweepervariants.board import Board, Size
-from ....utils.impl_obj import VALUE_CIRCLE, VALUE_CROSS
 
 
 NAME_ERS = "ERS"
@@ -27,10 +26,10 @@ class RuleERS(AbstractMinesRule):
     name = "Meteor Shower"
     name.zh_CN = "流星雨"
     doc = (
-        "Each row and column has exactly one special non-mine cell (marked on a vice board like 2L). For that special cell, its clue also equals the number of non-mine cells visible in a globally unified diagonal direction (lower-right or lower-left), including itself; mines and the board boundary block the view. Generation uses a fixed global direction by default."
+        "Each row and column has exactly one special non-mine cell (the vice board is marked like 2L, but the marks are withheld in the puzzle and must be deduced). For that special cell, its clue also equals the number of non-mine cells visible in a globally unified diagonal direction (lower-right or lower-left), including itself; mines and the board boundary block the view. The direction is the same for every special cell and must be deduced by the solver."
     )
     doc.zh_CN = (
-        "每行每列有且仅有一个特殊的非雷格子（副版标记同2L）。该特殊格必须为非雷，且其线索在满足该格其他规则的同时，还表示该格在全局统一的正左下方或正右下方能看见的非雷格数量（计算时包括自身），遇到雷和边界会阻挡视野；生成时方向固定。"
+        "每行每列有且仅有一个特殊的非雷格子（副版标记同2L，但出题时副版不给出标记，需自行判断）。该特殊格必须为非雷，且其线索在满足该格其他规则的同时，还表示该格在全局统一的正左下方或正右下方能看见的非雷格数量（计算时包括自身），遇到雷和边界会阻挡视野；所有特殊格子的方向一致，方向需自行确认。"
     )
     author = ("饿魔茶茶", 3507742359)
     tags = ["Variant", "Local", "Number Clue"]
@@ -39,7 +38,7 @@ class RuleERS(AbstractMinesRule):
     def __init__(self, board: "Board" = None, data=None) -> None:
         super().__init__(board, data)
         if data is None or str(data).strip() == "":
-            direction = "RD"
+            direction = "ANY"
         else:
             direction = str(data).upper().strip()
         if direction not in ("RD", "LD", "ANY"):
@@ -151,11 +150,5 @@ class RuleERS(AbstractMinesRule):
         pass
 
     def init_clear(self, board: 'Board', vice_board: bool) -> None:
-        bound = board.boundary()
-        for x in range(bound.x + 1):
-            for y in range(bound.y + 1):
-                pos = board.get_pos(x, y, NAME_ERS)
-                if pos is None:
-                    continue
-                if board.get_value(pos) is None:
-                    board.set_value(pos, VALUE_CROSS)
+        for pos, _ in board("F" if vice_board else "CF", key=NAME_ERS):
+            board.set_value(pos, None)
