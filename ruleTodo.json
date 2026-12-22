@@ -5548,5 +5548,12 @@
         "author_name": "タナトス",
         "doc": "这群聊的东西是不是有些太发散了",
         "image": "这个塔防我推荐过.png"
+    },
+    {
+        "time": 1797943268.0953124,
+        "name": "NOTIFY",
+        "author_uid": 2201963934,
+        "author_name": "NT",
+        "doc": "微信通知：参数为字符串，调用电脑里的dsh或其他agent使用computer use给微信里的文件传输助手发送文本消息"
     }
 ]
