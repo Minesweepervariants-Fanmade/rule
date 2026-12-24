@@ -84,11 +84,19 @@ class RuleTilde3T(AbstractMinesRule):
                     model.add_bool_or([mine.Not()]).only_enforce_if(s)
 
     def suggest_total(self, info: dict) -> None:
+        total_cells = 0
         has_triple = False
         for key in info.get("interactive", []):
+            total_cells += info["total"][key]
             width, height = info["size"][key]
             if max(width, height) >= 3:
                 has_triple = True
-        # Three mines forming one equally spaced triple is the smallest
-        # non-empty construction satisfying the rule.
-        info["soft_fn"](3 if has_triple else 0, 0)
+
+        # 与其他变体一致：默认取约 40% 的格子数作为雷数（5x5 即 10 雷）。
+        target = total_cells * 2 // 5
+        if has_triple and 0 < target < 3:
+            # 非零解至少需要构成一个等距三雷组。
+            target = 3
+        elif not has_triple:
+            target = 0
+        info["soft_fn"](target, 0)
