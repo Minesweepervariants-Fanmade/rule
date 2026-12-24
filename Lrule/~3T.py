@@ -81,7 +81,7 @@ class RuleTilde3T(AbstractMinesRule):
                 if cov:
                     model.add_bool_or([mine.Not(), *cov]).only_enforce_if(s)
                 else:
-                    model.add_bool_or([mine.Not()]).only_enforce_if(s)
+                    model.add(mine == 0).only_enforce_if(s)
 
     def suggest_total(self, info: dict) -> None:
         total_cells = 0
