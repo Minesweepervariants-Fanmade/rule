@@ -5597,5 +5597,12 @@
         "author_uid": 0,
         "author_name": "gourmetbird",
         "doc": "宽雷：每个雷占2格（可以斜向），线索在计算雷数时按组计算。"
+    },
+    {
+        "time": 1798736521.3926048,
+        "name": "1MP",
+        "author_uid": 81500378,
+        "author_name": "mabopei1",
+        "doc": "部分多雷：线索表示周围八格中非染色格雷数与染色格雷数的平方根之和"
     }
 ]
